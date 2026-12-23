@@ -146,7 +146,7 @@ private fun Screen() {
         Card("Peso (kg)") { WeightChart(window) }
         Card("Dettaglio per giorno") { DayTable(window.reversed()) }
         Text(
-            "Bruciate = riposo + attività Garmin dell'intera giornata (CIRQA fuori dalla corsa, Fenix in corsa) dal 21/11; prima, riposo + attività Withings. Stime dei dispositivi: la verifica vera è la media settimanale del peso.",
+            "Bruciate = totale giornaliero dell'anello Oura (riposo + attività, corsa inclusa) dal 23/12; dal 21/11 al 22/12 riposo + attività Garmin (CIRQA + Fenix); prima, riposo + attività Withings. Stime dei dispositivi: la verifica vera è la media settimanale del peso.",
             color = MUTED, fontSize = 11.sp,
         )
     }
@@ -192,7 +192,10 @@ private fun TodayCards(d: DayBalance?) {
     }
     if (d != null) {
         Text(
-            "Riposo ${fmt(d.resting)} · Attività Garmin (CIRQA + Fenix) ${fmt(d.run)} · Proteine ${fmt(d.protein)} g",
+            if (d.date >= DayBalance.OURA_FROM)
+                "Bruciate da Oura (riposo + attività) · Proteine ${fmt(d.protein)} g"
+            else
+                "Riposo ${fmt(d.resting)} · Attività Garmin (CIRQA + Fenix) ${fmt(d.run)} · Proteine ${fmt(d.protein)} g",
             color = MUTED, fontSize = 12.sp,
         )
     }

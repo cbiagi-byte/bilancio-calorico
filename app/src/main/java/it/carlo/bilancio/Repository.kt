@@ -18,14 +18,20 @@ data class DayBalance(
     val run: Int?,
     val partial: Boolean,
     val weight: Double?,
+    val oura: Int? = null,
 ) {
     /**
-     * From 2026-11-21 Carlo wears the Garmin CIRQA band outside runs, so Garmin's daily active kcal
-     * (here `run`) cover the whole day. Before that, Withings active kcal (which include the runs it
-     * imports from the Fenix) were the day's activity, with the Fenix as fallback.
+     * From 2026-12-23 Carlo wears the Oura ring day and night (runs included): Oura's
+     * total_calories (resting + active) is the day's burn.
+     * From 2026-11-21 to 2026-12-22 he wore the Garmin CIRQA band outside runs, so Garmin's daily
+     * active kcal (here `run`) covered the whole day. Before that, Withings active kcal (which
+     * include the runs it imports from the Fenix) were the day's activity, with the Fenix as fallback.
      */
-    val burned: Int? get() = resting?.let {
-        if (date >= GARMIN_ONLY_FROM) it + (run ?: 0) else it + (scanwatch ?: run ?: 0)
+    val burned: Int? get() = when {
+        date >= OURA_FROM -> oura
+        else -> resting?.let {
+            if (date >= GARMIN_ONLY_FROM) it + (run ?: 0) else it + (scanwatch ?: run ?: 0)
+        }
     }
     val diff: Int? get() = if (intake != null && burned != null) intake - burned!! else null
     val remaining: Int? get() = if (intake != null && target != null) target - intake else null
@@ -35,15 +41,17 @@ data class DayBalance(
         .put("target", target ?: JSONObject.NULL).put("resting", resting ?: JSONObject.NULL)
         .put("scanwatch", scanwatch ?: JSONObject.NULL).put("run", run ?: JSONObject.NULL)
         .put("partial", partial).put("weight", weight ?: JSONObject.NULL)
+        .put("oura", oura ?: JSONObject.NULL)
 
     companion object {
         const val GARMIN_ONLY_FROM = "2026-11-21"
+        const val OURA_FROM = "2026-12-23"
         private fun JSONObject.intOrNull(k: String): Int? = if (isNull(k) || !has(k)) null else optInt(k)
         private fun JSONObject.dblOrNull(k: String): Double? = if (isNull(k) || !has(k)) null else optDouble(k)
         fun fromJson(o: JSONObject) = DayBalance(
             o.getString("date"), o.intOrNull("intake"), o.intOrNull("protein"), o.intOrNull("target"),
             o.intOrNull("resting"), o.intOrNull("scanwatch"), o.intOrNull("run"),
-            o.optBoolean("partial"), o.dblOrNull("weight"),
+            o.optBoolean("partial"), o.dblOrNull("weight"), o.intOrNull("oura"),
         )
     }
 }
@@ -92,26 +100,35 @@ class Repository(private val context: Context) {
             val intake = fetchIntake(client, start, todayDate)
             val scanwatch = fetchScanwatch(client, start, todayDate)
             val targets = fetchTargets(client)
+            val oura = fetchOura(client, start, todayDate)
 
-            val dates = (metrics.keys + intake.keys).filter { it >= start.toString() && it <= todayDate.toString() }.toSortedSet()
+            val dates = (metrics.keys + intake.keys + oura.keys)
+                .filter { it >= start.toString() && it <= todayDate.toString() }.toSortedSet()
+            val cachedByDate = cached().associateBy { it.date }
             val fresh = dates.map { d ->
                 val m = metrics[d]
                 val i = intake[d]
                 val dow = LocalDate.parse(d).dayOfWeek.value // 1 = Monday
+                // Up to 2026-12-22 keep the burn already cached (computed when Garmin was the source):
+                // athletedata's daily metrics for those days may now come from a partial phone source.
+                val old = cachedByDate[d]
+                val keepOld = d < DayBalance.OURA_FROM && old?.resting != null &&
+                    (m?.partial == true || m?.resting == null || (old?.resting ?: 0) > (m?.resting ?: 0))
                 DayBalance(
                     date = d,
                     intake = i?.first,
                     protein = i?.second,
                     target = targets[dow],
-                    resting = m?.resting,
-                    scanwatch = scanwatch[d],
-                    run = m?.run,
-                    partial = m?.partial ?: (d == todayDate.toString()),
-                    weight = m?.weight,
+                    resting = if (keepOld) old?.resting else m?.resting,
+                    scanwatch = scanwatch[d] ?: old?.scanwatch,
+                    run = if (keepOld) old?.run else m?.run,
+                    partial = d == todayDate.toString() || (!keepOld && (m?.partial ?: false)),
+                    weight = m?.weight ?: old?.weight,
+                    oura = oura[d],
                 )
             }
             // Merge with cache: fresh days replace cached ones, older cached days are kept.
-            val merged = cached().associateBy { it.date }.toMutableMap()
+            val merged = cachedByDate.toMutableMap()
             fresh.forEach { merged[it.date] = it }
             val keepFrom = todayDate.minusDays(120).toString()
             val list = merged.values.filter { it.date >= keepFrom }.sortedBy { it.date }
@@ -215,6 +232,29 @@ class Repository(private val context: Context) {
             // Skip obviously broken days (active > 3000 and not below the day's total).
             val broken = kcal != null && kcal > 3000 && total > 0 && kcal >= total
             if (d.length == 10 && kcal != null && !broken) out[d] = kcal.roundToInt()
+        }
+        return out
+    }
+
+    /** date -> Oura total_calories (resting + active), from 2026-12-23 on. */
+    private fun fetchOura(c: McpClient, start: LocalDate, end: LocalDate): Map<String, Int> {
+        val out = HashMap<String, Int>()
+        val from = maxOf(start, LocalDate.parse(DayBalance.OURA_FROM))
+        if (from.isAfter(end)) return out
+        val res = try {
+            c.callTool(
+                "oura_get_daily_activity",
+                JSONObject().put("start_date", from.toString()).put("end_date", end.toString())
+            )
+        } catch (_: Exception) {
+            return out
+        }
+        val arr = res.optJSONArray("data") ?: res.optJSONArray("recent_days") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val a = arr.getJSONObject(i)
+            val d = a.optString("day").take(10)
+            val total = a.numOrNull("total_calories")
+            if (d.length == 10 && total != null && total > 0) out[d] = total.roundToInt()
         }
         return out
     }
